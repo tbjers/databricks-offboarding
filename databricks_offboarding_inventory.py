@@ -17,13 +17,16 @@
 # MAGIC numbers and identifiers only (table names, `%run` targets, secret *scope* names, widget names, pip packages,
 # MAGIC storage roots).
 # MAGIC
+# MAGIC **Supply chain:** the `%pip` cell is the only internet access. Versions are pinned; to avoid PyPI entirely, put vetted
+# MAGIC wheels in a Volume and use `%pip install --no-index --find-links /Volumes/<cat>/<schema>/<vol>/wheels openpyxl==3.1.5 databricks-sdk==0.173.0`.
+# MAGIC
 # MAGIC **Cost caveat:** `list_cost` is DBUs × Databricks *list* price. It excludes negotiated discounts and the GCP
 # MAGIC VM/disk/network bill, which Google charges separately (join your GCP billing export on the
 # MAGIC `ClusterId`/`JobId` labels if you need that).
 
 # COMMAND ----------
 
-# MAGIC %pip install -q openpyxl "databricks-sdk>=0.40"
+# MAGIC %pip install -q --only-binary=:all: openpyxl==3.1.5 databricks-sdk==0.173.0
 
 # COMMAND ----------
 
@@ -38,6 +41,10 @@ OUTPUT_CATALOG = "main"          # must exist and you need CREATE SCHEMA / CREAT
 OUTPUT_SCHEMA = "offboarding"
 OUTPUT_VOLUME = "exports"
 TABLE_PREFIX = "offboard_"
+# The output schema must be NEW (or explicitly allowed) and readable only by these principals.
+# Results include billing, audit-derived user activity and every user's notebook paths.
+ALLOW_EXISTING_SCHEMA = False
+ALLOWED_READERS = {"admins"}      # groups/users besides yourself allowed to hold grants on the catalog/schema
 WRITE_DELTA = True
 WRITE_EXCEL = True
 
@@ -49,6 +56,11 @@ MAX_FILES_TO_SCAN = 20000
 MAX_FILE_BYTES = 8 * 1024 * 1024
 SCAN_LIBRARY_ARTIFACTS = True     # download wheels/JARs referenced by jobs & clusters and inspect them
 API_WORKERS = 8
+# Artifacts referenced by job/cluster configs are only fetched from these locations (no attacker-chosen URIs).
+ARTIFACT_ALLOWED_PREFIXES = ("dbfs:/", "/Volumes/", "/Workspace/")
+ALLOWED_GCS_BUCKETS = []          # e.g. ["my-company-artifacts"] to also allow gs://my-company-artifacts/...
+MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
+MAX_UNZIPPED_BYTES = 1024 * 1024 * 1024
 
 # Target server, used only for flagging. Adjust CPU/RAM to the real box.
 TARGET_CORES = 16
@@ -57,14 +69,47 @@ TARGET_GPU_VRAM_GB = 16           # RTX 5080
 
 # COMMAND ----------
 
-import base64, collections, datetime as dt, hashlib, io, json, math, os, re, sys, zipfile
+import base64, collections, datetime as dt, hashlib, io, json, math, os, re, shutil, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.workspace import ExportFormat
 
+for _ident in (OUTPUT_CATALOG, OUTPUT_SCHEMA, OUTPUT_VOLUME, TABLE_PREFIX):
+    assert re.fullmatch(r"\w+", _ident), f"invalid identifier: {_ident!r}"
+
 w = WorkspaceClient()
+# Refuse to run if the SDK was redirected (env vars / ~/.databrickscfg) to another host or auth method.
+_ws_url = spark.conf.get("spark.databricks.workspaceUrl")
+assert w.config.auth_type == "runtime", f"unexpected SDK auth_type {w.config.auth_type!r}; unset DATABRICKS_* env vars"
+assert w.config.host.rstrip("/").endswith(_ws_url), f"SDK host {w.config.host} != this workspace {_ws_url}"
+
+ME = spark.sql("SELECT current_user()").first()[0]
+_schema_exists = spark.sql(f"SHOW SCHEMAS IN `{OUTPUT_CATALOG}` LIKE '{OUTPUT_SCHEMA}'").count() > 0
+assert ALLOW_EXISTING_SCHEMA or not _schema_exists, (
+    f"{OUTPUT_CATALOG}.{OUTPUT_SCHEMA} already exists; pick a new schema or set ALLOW_EXISTING_SCHEMA=True after checking its grants")
+
+
+READ_PRIVS = {"SELECT", "READ_VOLUME", "READ VOLUME", "ALL_PRIVILEGES", "ALL PRIVILEGES", "MANAGE",
+              "MODIFY", "WRITE_VOLUME", "WRITE VOLUME"}
+
+
+def check_grants(securable):
+    """Fail closed if anyone other than me / ALLOWED_READERS holds privileges that would let them read outputs."""
+    bad = []
+    for row in spark.sql(f"SHOW GRANTS ON {securable}").collect():
+        g = {k.lower(): v for k, v in row.asDict().items()}
+        who, priv = g.get("principal"), str(g.get("actiontype", "")).upper()
+        if priv in READ_PRIVS and who != ME and who not in ALLOWED_READERS:
+            bad.append(f"{who}:{priv}")
+    assert not bad, f"{securable} has grants for other principals ({', '.join(sorted(set(bad))[:20])}). " \
+                    f"Use an admin-only catalog or add them to ALLOWED_READERS."
+
+
+check_grants(f"CATALOG `{OUTPUT_CATALOG}`")
+if _schema_exists:
+    check_grants(f"SCHEMA `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}`")
 WORKSPACE_ID = str(w.get_workspace_id())
 SNAPSHOT_TS = dt.datetime.now(dt.timezone.utc).replace(microsecond=0, tzinfo=None)
 ERRORS = []
@@ -77,8 +122,21 @@ def ev(x):
     return getattr(x, "value", x)
 
 
+_REDACT = [
+    (re.compile(r"(\b[A-Za-z][\w+.-]*://)[^/@\s'\"]+@"), r"\1***@"),                       # user:token@host
+    (re.compile(r"([?&](?:token|access_token|api_key|key|sig|signature|password|pwd|secret|sv|se|sp)=)[^&\s'\"]+", re.I), r"\1***"),
+    (re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat|glpat|dapi|xox[bpas])[-_]?[A-Za-z0-9_\-]{10,}"), "***"),
+]
+
+
+def redact(s):
+    for rx, sub in _REDACT:
+        s = rx.sub(sub, s)
+    return s
+
+
 def note_error(stage, ident, exc):
-    ERRORS.append({"stage": stage, "id": str(ident)[:300], "error": f"{type(exc).__name__}: {exc}"[:800]})
+    ERRORS.append({"stage": stage, "id": redact(str(ident))[:300], "error": redact(f"{type(exc).__name__}: {exc}")[:800]})
 
 
 def try_sql(stage, query):
@@ -687,8 +745,8 @@ MAGIC_PREFIX_RE = re.compile(r"^\s*(?:#|--|//)\s*MAGIC ?")
 PY_IMPORT_RE = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import\b|import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?"
                           r"(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)\s*;?\s*$)")
 DBUTILS_RE = re.compile(r"\bdbutils\.(\w+)(?:\.(\w+))?")
-SECRET_RE = re.compile(r"dbutils\.secrets\.get(?:Bytes)?\(\s*(?:scope\s*=\s*)?[fr]?['\"]([^'\"]+)['\"]")
-SQL_SECRET_RE = re.compile(r"\bsecret\s*\(\s*['\"]([^'\"]+)['\"]", re.I)
+SECRET_RE = re.compile(r"dbutils\.secrets\.get(?:Bytes)?\(\s*(?:scope\s*=\s*)?[fr]?['\"]([\w.\-{}]{1,128})['\"]")
+SQL_SECRET_RE = re.compile(r"(?<![\w.])secret\s*\(\s*['\"]([\w.\-]{1,128})['\"]\s*,", re.I)  # secret('scope', 'key')
 WIDGET_RE = re.compile(r"(?:dbutils\.widgets\.(?:text|dropdown|combobox|multiselect|get)|getArgument)\(\s*(?:name\s*=\s*)?['\"]([^'\"]+)['\"]")
 TBL = r"`?[\w{}$]+`?\.`?[\w{}$]+`?\.`?[\w{}$]+`?"
 TABLE_SQL_RE = re.compile(rf"\b(?:FROM|JOIN|INTO|UPDATE|TABLE|USING)\s+({TBL})", re.I)
@@ -698,6 +756,10 @@ STORAGE_RE = re.compile(r"(gs://[\w\-.]+|s3a?://[\w\-.]+|abfss://[^/\s'\"]+|/Vol
 IMPLICIT_SPARK_RE = re.compile(r"(?<![\w.])spark\.(?:sql|read|readStream|table|createDataFrame|range|conf|catalog|udf)\b")
 SPARK_SESSION_RE = re.compile(r"SparkSession\.builder|\.getOrCreate\(\)|DatabricksSession")
 PYSPARK_RE = re.compile(r"\bpyspark\b|(?<![\w.])spark\.")
+PIP_VALUE_OPTS = {"-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--trusted-host", "-r",
+                  "--requirement", "-c", "--constraint", "-e", "--editable", "--target", "-t", "--proxy", "--cert",
+                  "--client-cert"}
+PIP_TOKEN_OK = re.compile(r"[A-Za-z0-9_.\-\[\]=<>!~,]{1,200}")
 MAGIC_LEVEL = {"run": "MEDIUM", "sql": "LOW", "scala": "MEDIUM", "r": "LOW", "sh": "LOW", "fs": "MEDIUM", "pip": "LOW"}
 DBUTILS_LEVEL = {"notebook": "MEDIUM", "jobs": "MEDIUM", "fs": "MEDIUM", "secrets": "MEDIUM",
                  "widgets": "MEDIUM", "library": "LOW", "credentials": "HIGH", "data": "LOW", "preview": "MEDIUM"}
@@ -745,7 +807,19 @@ def scan_text(text, language=None, r=None):
                 if magic == "pip" and arg:
                     toks = arg.split()
                     if toks and toks[0] == "install":
-                        r["pip"].update(t for t in toks[1:] if not t.startswith("-"))
+                        skip = False
+                        for t in toks[1:]:
+                            if skip:
+                                skip = False
+                                continue
+                            if t in PIP_VALUE_OPTS:
+                                skip = True
+                                continue
+                            if t.startswith("-"):
+                                continue
+                            t = redact(t)
+                            if PIP_TOKEN_OK.fullmatch(t) or "***" in t:
+                                r["pip"].add(t)
             continue
         body = MAGIC_PREFIX_RE.sub("", raw)
         s = body.strip()
@@ -777,7 +851,8 @@ def scan_text(text, language=None, r=None):
             if rx.search(body):
                 _hit(r, f, cat, lvl, ln)
         r["secret_scopes"].update(SECRET_RE.findall(body))
-        r["secret_scopes"].update(SQL_SECRET_RE.findall(body))
+        if (language or "").upper() == "SQL" or MAGIC_PREFIX_RE.match(raw):
+            r["secret_scopes"].update(SQL_SECRET_RE.findall(body))
         r["widgets"].update(WIDGET_RE.findall(body))
         for t in TABLE_SQL_RE.findall(body) + TABLE_API_RE.findall(body):
             r["tables"].add(t.replace("`", "").lower())
@@ -842,17 +917,24 @@ JAR_DBX_RE = re.compile(rb"com/databricks/[\w/$]+")
 JAR_ML_RE = re.compile(rb"ml/dmlc/xgboost|org/tensorflow|ai/djl|ai/onnxruntime|org/deeplearning4j|com/johnsnowlabs")
 
 
+def _check_zip(z):
+    total = sum(i.file_size for i in z.infolist())
+    if total > MAX_UNZIPPED_BYTES:
+        raise ValueError(f"uncompressed size {total} exceeds MAX_UNZIPPED_BYTES")
+
+
 def scan_wheel(data):
     r = new_scan()
     reqs = []
     with zipfile.ZipFile(io.BytesIO(data)) as z:
+        _check_zip(z)
         for n in z.namelist():
             if n.endswith(".py"):
                 scan_text(z.read(n).decode("utf-8", "replace"), "PYTHON", r)
             elif n.endswith(".dist-info/METADATA"):
                 for line in z.read(n).decode("utf-8", "replace").splitlines():
                     if line.startswith("Requires-Dist:"):
-                        reqs.append(line.split(":", 1)[1].strip().split(";")[0].strip())
+                        reqs.append(redact(line.split(":", 1)[1].strip().split(";")[0].strip()))
     out = finalize(r)
     out["evidence_lines"] = ""  # line numbers meaningless across files
     out["pip_installs"] = sorted(set(out["pip_installs"]) | set(reqs))
@@ -869,6 +951,7 @@ def scan_wheel(data):
 def scan_jar(data):
     dbx, ml, spark_ = set(), set(), False
     with zipfile.ZipFile(io.BytesIO(data)) as z:
+        _check_zip(z)
         for n in z.namelist():
             if not n.endswith(".class") or n.startswith("com/databricks/"):
                 continue
@@ -974,19 +1057,36 @@ def scan_ws(item):
     return row
 
 
-ARTIFACT_DIR = "/tmp/offboard_artifacts"
-os.makedirs(ARTIFACT_DIR, exist_ok=True)
+ARTIFACT_DIR = tempfile.mkdtemp(prefix="offboard_")   # 0700, unpredictable name
+
+
+def artifact_allowed(uri):
+    if uri.startswith(ARTIFACT_ALLOWED_PREFIXES):
+        return True
+    m = re.match(r"gs://([^/]+)/", uri)
+    return bool(m and m.group(1) in ALLOWED_GCS_BUCKETS)
 
 
 def fetch_bytes(uri):
+    if not artifact_allowed(uri):
+        raise PermissionError("location not in ARTIFACT_ALLOWED_PREFIXES/ALLOWED_GCS_BUCKETS; not fetched")
     if uri.startswith("/Workspace/"):
+        st = w.workspace.get_status(norm_ws_path(uri))
+        if st.size and st.size > MAX_ARTIFACT_BYTES:
+            raise ValueError(f"too large: {st.size} bytes")
         with w.workspace.download(norm_ws_path(uri), format=ExportFormat.AUTO) as f:
-            return f.read()
-    local = f"{ARTIFACT_DIR}/{hashlib.sha1(uri.encode()).hexdigest()[:12]}_{os.path.basename(uri)}"
-    if not os.path.exists(local):
+            return f.read(MAX_ARTIFACT_BYTES + 1)
+    info = dbutils.fs.ls(uri)
+    if len(info) != 1 or info[0].size > MAX_ARTIFACT_BYTES:
+        raise ValueError("not a single file or too large")
+    local = os.path.join(ARTIFACT_DIR, hashlib.sha1(uri.encode()).hexdigest()[:16])
+    try:
         dbutils.fs.cp(uri, "file:" + local)
-    with open(local, "rb") as f:
-        return f.read()
+        with open(local, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(local):
+            os.remove(local)
 
 
 def scan_external(item):
@@ -1270,7 +1370,6 @@ libs_df = pd.DataFrame(LIB_ROWS)
 git_df = pd.DataFrame(GIT_CODE_REFS)
 errors_df = pd.DataFrame(ERRORS)
 print(f"summary={len(summary_df)} flags={len(flags_df)} errors={len(errors_df)}")
-display(summary_df.head(50))
 
 # COMMAND ----------
 
@@ -1287,12 +1386,12 @@ def _str(v):
     if isinstance(v, float) and math.isnan(v):
         return None
     if isinstance(v, (list, tuple, set)):
-        return ", ".join(str(x) for x in v)
+        return redact(", ".join(str(x) for x in v))
     if isinstance(v, dict):
-        return ", ".join(f"{k}={x}" for k, x in v.items()) if v else None
+        return redact(", ".join(f"{k}={x}" for k, x in v.items())) if v else None
     if v is pd.NaT:
         return None
-    return str(v)
+    return redact(str(v))
 
 
 def to_spark(pdf):
@@ -1331,7 +1430,9 @@ SHEETS = {
     "errors": errors_df,
 }
 
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}`")
+if not _schema_exists:
+    spark.sql(f"CREATE SCHEMA `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}` COMMENT 'offboarding inventory - admin only'")
+check_grants(f"SCHEMA `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}`")
 
 if WRITE_DELTA:
     for name, pdf in SHEETS.items():
@@ -1350,6 +1451,14 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils import get_column_letter
 
 
+def _cell(v):
+    s = _str(v)
+    if s is None:
+        return None
+    s = ILLEGAL_CHARACTERS_RE.sub("", s)[:32000]
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s   # block formula injection
+
+
 def excel_safe(pdf):
     out = pdf.copy()
     for c in out.columns:
@@ -1357,7 +1466,7 @@ def excel_safe(pdf):
         if isinstance(s.dtype, pd.DatetimeTZDtype):
             out[c] = s.dt.tz_localize(None)
         elif s.dtype == object:
-            out[c] = s.map(lambda v: None if _str(v) is None else ILLEGAL_CHARACTERS_RE.sub("", _str(v))[:32000])
+            out[c] = s.map(_cell)
     return out
 
 
@@ -1390,12 +1499,21 @@ def write_excel(sheets, path):
 
 if WRITE_EXCEL:
     spark.sql(f"CREATE VOLUME IF NOT EXISTS `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}`.`{OUTPUT_VOLUME}`")
+    _vol = {k.lower(): v for k, v in spark.sql(
+        f"DESCRIBE VOLUME `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}`.`{OUTPUT_VOLUME}`").first().asDict().items()}
+    assert str(_vol.get("volume_type", "")).upper() == "MANAGED", f"output volume must be MANAGED, got {_vol.get('volume_type')}"
+    check_grants(f"VOLUME `{OUTPUT_CATALOG}`.`{OUTPUT_SCHEMA}`.`{OUTPUT_VOLUME}`")
     fname = f"databricks_inventory_{SNAPSHOT_TS:%Y%m%d_%H%M%S}.xlsx"
-    local = f"/tmp/{fname}"
+    local = os.path.join(ARTIFACT_DIR, fname)
     write_excel({**SHEETS, "errors": pd.DataFrame(ERRORS)}, local)
     target = f"/Volumes/{OUTPUT_CATALOG}/{OUTPUT_SCHEMA}/{OUTPUT_VOLUME}/{fname}"
-    dbutils.fs.cp(f"file:{local}", target)
+    try:
+        dbutils.fs.cp(f"file:{local}", target)
+    finally:
+        os.remove(local)
     print(f"Excel written: {target}\nDownload: Catalog Explorer > {OUTPUT_CATALOG} > {OUTPUT_SCHEMA} > Volumes > {OUTPUT_VOLUME}")
 
 if ERRORS:
     print(f"{len(ERRORS)} non-fatal errors; see the 'errors' sheet/table")
+
+shutil.rmtree(ARTIFACT_DIR, ignore_errors=True)
