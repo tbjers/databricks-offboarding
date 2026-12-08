@@ -44,7 +44,7 @@ TABLE_PREFIX = "offboard_"
 # The output schema must be NEW (or explicitly allowed) and readable only by these principals.
 # Results include billing, audit-derived user activity and every user's notebook paths.
 ALLOW_EXISTING_SCHEMA = False
-ALLOWED_READERS = {"admins"}      # groups/users besides yourself allowed to hold grants on the catalog/schema
+ALLOWED_READERS = set()           # account-level groups/users besides yourself allowed to hold grants on the catalog/schema
 WRITE_DELTA = True
 WRITE_EXCEL = True
 

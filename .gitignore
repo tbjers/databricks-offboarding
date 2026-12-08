@@ -1,0 +1,37 @@
+# Inventory output: contains emails, costs, notebook paths. Never commit.
+*.xlsx
+*.xls
+*.csv
+*.tsv
+*.parquet
+*.json
+exports/
+output/
+outputs/
+results/
+
+# Downloaded artifacts
+*.whl
+*.jar
+*.egg
+
+# Databricks / credentials
+.databrickscfg
+.databricks/
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
